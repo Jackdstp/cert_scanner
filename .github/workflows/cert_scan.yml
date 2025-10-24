@@ -1,0 +1,54 @@
+name: Certificate Expiry Scanner
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+  schedule:
+    # Run weekly on Monday at 9 AM UTC
+    - cron: '0 9 * * 1'
+  workflow_dispatch:  # Allow manual trigger
+
+jobs:
+  scan-certificates:
+    runs-on: ubuntu-latest
+    
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@v4
+    
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: '3.11'
+    
+    - name: Make script executable
+      run: chmod +x cert_scanner.py
+    
+    - name: Run certificate scanner
+      id: scan
+      run: |
+        python cert_scanner.py
+      continue-on-error: true
+    
+    - name: Upload certificate report
+      uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: certificate-report
+        path: cert_report.csv
+        retention-days: 90
+    
+    - name: Display report contents
+      if: always()
+      run: |
+        echo "Certificate Report:"
+        echo "=================="
+        cat cert_report.csv
+    
+    - name: Check scan result
+      if: steps.scan.outcome == 'failure'
+      run: |
+        echo "::error::Certificate scan failed - one or more certificates are expiring soon or expired!"
+        exit 1

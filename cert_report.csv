@@ -1,0 +1,5 @@
+host,subject,issuer,days_to_expiry
+google.com,*.google.com,WR2,61
+github.com,github.com,Sectigo ECC Domain Validation Secure Server CA,104
+cloudflare.com,26d54cff.sni.cloudflaressl.com,WE1,46
+amazon.com,*.peg.a2z.com,DigiCert Global CA G2,238
