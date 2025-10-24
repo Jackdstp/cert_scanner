@@ -8,6 +8,7 @@ import ssl
 import socket
 import csv
 import sys
+import subprocess
 from datetime import datetime
 from typing import Dict, List, Optional
 
@@ -23,11 +24,116 @@ def read_hosts(filename: str) -> List[str]:
         sys.exit(1)
 
 
+def get_certificate_info_openssl(hostname: str, port: int = 443) -> Optional[Dict[str, any]]:
+    """
+    Use openssl command to retrieve certificate information.
+    This works for both valid and expired certificates.
+    """
+    try:
+        # Use openssl s_client to get certificate
+        cmd = [
+            'openssl', 's_client',
+            '-connect', f'{hostname}:{port}',
+            '-servername', hostname,
+            '-showcerts'
+        ]
+        
+        # Run openssl command
+        result = subprocess.run(
+            cmd,
+            input=b'',
+            capture_output=True,
+            timeout=10
+        )
+        
+        # Parse the output to get certificate
+        output = result.stdout.decode('utf-8', errors='ignore')
+        
+        # Extract certificate portion
+        cert_start = output.find('-----BEGIN CERTIFICATE-----')
+        cert_end = output.find('-----END CERTIFICATE-----', cert_start)
+        
+        if cert_start == -1 or cert_end == -1:
+            return None
+        
+        cert_pem = output[cert_start:cert_end + len('-----END CERTIFICATE-----')]
+        
+        # Write cert to temp file and parse it
+        import tempfile
+        import os
+        with tempfile.NamedTemporaryFile(mode='w', suffix='.pem', delete=False) as f:
+            f.write(cert_pem)
+            temp_cert_path = f.name
+        
+        try:
+            # Get certificate details
+            result = subprocess.run(
+                ['openssl', 'x509', '-in', temp_cert_path, '-noout',
+                 '-subject', '-issuer', '-enddate'],
+                capture_output=True, text=True, timeout=5
+            )
+            
+            if result.returncode != 0:
+                return None
+            
+            # Parse output
+            subject_cn = 'N/A'
+            issuer_cn = 'N/A'
+            expiry_date_str = None
+            
+            for line in result.stdout.strip().split('\n'):
+                if line.startswith('subject='):
+                    subject_str = line.replace('subject=', '')
+                    # Extract CN
+                    if 'CN=' in subject_str or 'CN =' in subject_str:
+                        cn_part = subject_str.split('CN')[-1].strip(' =')
+                        subject_cn = cn_part.split(',')[0].strip()
+                        
+                elif line.startswith('issuer='):
+                    issuer_str = line.replace('issuer=', '')
+                    if 'CN=' in issuer_str or 'CN =' in issuer_str:
+                        cn_part = issuer_str.split('CN')[-1].strip(' =')
+                        issuer_cn = cn_part.split(',')[0].strip()
+                        
+                elif line.startswith('notAfter='):
+                    expiry_date_str = line.replace('notAfter=', '')
+            
+            if not expiry_date_str:
+                return None
+            
+            # Parse expiry date
+            expiry_date = datetime.strptime(expiry_date_str, '%b %d %H:%M:%S %Y %Z')
+            days_to_expiry = (expiry_date - datetime.utcnow()).days
+            
+            return {
+                'host': hostname,
+                'subject': subject_cn,
+                'issuer': issuer_cn,
+                'days_to_expiry': days_to_expiry,
+                'expiry_date': expiry_date.strftime('%Y-%m-%d'),
+                'status': 'expired' if days_to_expiry < 0 else 'valid'
+            }
+            
+        finally:
+            try:
+                os.unlink(temp_cert_path)
+            except:
+                pass
+                
+    except subprocess.TimeoutExpired:
+        print(f"Error: Connection timeout for {hostname}")
+        return None
+    except Exception as e:
+        print(f"Error: Unexpected error for {hostname}: {e}")
+        return None
+
+
 def get_certificate_info(hostname: str, port: int = 443) -> Optional[Dict[str, any]]:
     """
     Connect to host and retrieve SSL certificate information.
-    Returns dict with certificate details or None if connection fails.
+    Falls back to openssl if standard library method fails.
     """
+    # Try standard library first (works for valid certs)
     context = ssl.create_default_context()
     
     try:
@@ -46,28 +152,30 @@ def get_certificate_info(hostname: str, port: int = 443) -> Optional[Dict[str, a
                 # Calculate days to expiry
                 expiry_date_str = cert['notAfter']
                 expiry_date = datetime.strptime(expiry_date_str, '%b %d %H:%M:%S %Y %Z')
-                days_to_expiry = (expiry_date - datetime.now()).days
+                days_to_expiry = (expiry_date - datetime.utcnow()).days
                 
                 return {
                     'host': hostname,
                     'subject': subject_cn,
                     'issuer': issuer_cn,
                     'days_to_expiry': days_to_expiry,
-                    'expiry_date': expiry_date.strftime('%Y-%m-%d')
+                    'expiry_date': expiry_date.strftime('%Y-%m-%d'),
+                    'status': 'expired' if days_to_expiry < 0 else 'valid'
                 }
-    
+                
+    except ssl.SSLCertVerificationError:
+        # Certificate verification failed - try with openssl
+        return get_certificate_info_openssl(hostname, port)
+        
     except socket.gaierror:
         print(f"Error: Could not resolve hostname {hostname}")
         return None
     except socket.timeout:
         print(f"Error: Connection timeout for {hostname}")
         return None
-    except ssl.SSLError as e:
-        print(f"Error: SSL error for {hostname}: {e}")
-        return None
     except Exception as e:
-        print(f"Error: Unexpected error for {hostname}: {e}")
-        return None
+        # Try openssl as fallback
+        return get_certificate_info_openssl(hostname, port)
 
 
 def write_report(results: List[Dict[str, any]], filename: str = 'cert_report.csv'):
